@@ -2,24 +2,50 @@ import asyncio
 import json
 import os
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from pocketoptionapi_async.client import AsyncPocketOptionClient
 
 app = FastAPI(title="Pocket Signal Bridge")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 SSID = os.getenv("POCKET_SSID", "").strip()
 PO_CLIENT: AsyncPocketOptionClient | None = None
 CLIENT_LOCK = asyncio.Lock()
 
 
-async def get_client() -> AsyncPocketOptionClient:
+async def reset_client():
+    global PO_CLIENT
+    if PO_CLIENT is not None:
+        try:
+            await PO_CLIENT.disconnect()
+        except Exception:
+            pass
+        PO_CLIENT = None
+
+
+async def get_client(force_reconnect: bool = False) -> AsyncPocketOptionClient:
     global PO_CLIENT
     async with CLIENT_LOCK:
+        if force_reconnect:
+            await reset_client()
+
+        if PO_CLIENT is not None and getattr(PO_CLIENT, "is_connected", True) is False:
+            await reset_client()
+
         if PO_CLIENT is None:
             if not SSID:
                 raise RuntimeError("Missing POCKET_SSID environment variable on Render.")
             client = AsyncPocketOptionClient(ssid=SSID)
-            await client.connect()
+            await asyncio.wait_for(client.connect(), timeout=15)
             PO_CLIENT = client
+
         return PO_CLIENT
 
 
@@ -32,7 +58,12 @@ async def keepalive_ping(websocket: WebSocket, interval: float = 2.0):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "ssid_set": bool(SSID)}
+    connected = bool(PO_CLIENT is not None and getattr(PO_CLIENT, "is_connected", False))
+    return {
+        "status": "ok",
+        "ssid_set": bool(SSID),
+        "po_connected": connected
+    }
 
 
 @app.websocket("/ws")
@@ -50,14 +81,40 @@ async def ws_endpoint(websocket: WebSocket):
             raw = await websocket.receive_text()
             data = json.loads(raw)
             action = data.get("action", "")
-            asset = data.get("asset", "EURUSD_otc")
+            asset = str(data.get("asset", "EURUSD_otc")).strip() or "EURUSD_otc"
             timeframe = int(data.get("timeframe", 60))
+            count = int(data.get("count", 50))
 
             if action in ("subscribe", "get_candles"):
-                candles = await client.get_candles(asset, timeframe, 50)
+                try:
+                    client = await get_client()
+                    candles = await asyncio.wait_for(
+                        client.get_candles(asset, timeframe, count),
+                        timeout=12
+                    )
+                except asyncio.TimeoutError:
+                    # Re-inisyalize kliyan an si l te bloke apre yon dekoneksyon
+                    await get_client(force_reconnect=True)
+                    await websocket.send_text(json.dumps({
+                        "type": "error",
+                        "asset": asset,
+                        "timeframe": timeframe,
+                        "message": f"Timeout pou {asset}: PocketOption pa voye bouji a tan (tcheke logs pou wè si li fèmen ak 41)."
+                    }))
+                    continue
+                except Exception as fetch_exc:
+                    await get_client(force_reconnect=True)
+                    await websocket.send_text(json.dumps({
+                        "type": "error",
+                        "asset": asset,
+                        "timeframe": timeframe,
+                        "message": str(fetch_exc)
+                    }))
+                    continue
+
                 balance = None
                 try:
-                    bal = await client.get_balance()
+                    bal = await asyncio.wait_for(client.get_balance(), timeout=8)
                     balance = getattr(bal, "balance", bal)
                 except Exception:
                     balance = None
@@ -89,4 +146,4 @@ async def ws_endpoint(websocket: WebSocket):
             await ping_task
         except asyncio.CancelledError:
             pass
-                
+            
