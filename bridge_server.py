@@ -23,6 +23,13 @@ async def get_client() -> AsyncPocketOptionClient:
         return PO_CLIENT
 
 
+async def keepalive_ping(websocket: WebSocket, interval: float = 2.0):
+    """Voye yon ping chak 2 segonn bay kliyan WebSocket la pou kenbe koneksyon an vivan."""
+    while True:
+        await asyncio.sleep(interval)
+        await websocket.send_text(json.dumps({"type": "ping"}))
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok", "ssid_set": bool(SSID)}
@@ -31,6 +38,7 @@ async def health():
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
     await websocket.accept()
+    ping_task = asyncio.create_task(keepalive_ping(websocket, interval=2.0))
     try:
         client = await get_client()
         await websocket.send_text(json.dumps({
@@ -75,4 +83,10 @@ async def ws_endpoint(websocket: WebSocket):
             }))
         except Exception:
             pass
-              
+    finally:
+        ping_task.cancel()
+        try:
+            await ping_task
+        except asyncio.CancelledError:
+            pass
+                
